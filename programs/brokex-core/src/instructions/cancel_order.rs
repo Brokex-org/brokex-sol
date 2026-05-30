@@ -18,7 +18,7 @@ pub struct CancelOrder<'info> {
 
     #[account(
         mut,
-        seeds = [POSITION_SEED, trader.key().as_ref(), asset_id.as_bytes(), trade_id.to_le_bytes().as_ref()],
+        seeds = [POSITION_SEED, trade_id.to_le_bytes().as_ref()],
         bump = position.bump,
         has_one = trader @ CoreError::Unauthorized,
         constraint = position.state == PositionState::Pending @ CoreError::Unauthorized,

@@ -4,13 +4,12 @@ use crate::state::*;
 use crate::constants::*;
 use crate::oracle;
 use crate::error::CoreError;
+use crate::close_engine::{execute_close, CloseCpiAccounts, CloseReason};
 use crate::logic::{
-    calculate_liquidation_price, capital_delta_close_remove_side, capital_delta_open_add_side,
-    execution_price_with_spread, funding_fee_amount, funding_index_for_direction, sync_risk_from_oi,
+    calculate_liquidation_price, capital_delta_open_add_side,
+    execution_price_with_spread, funding_index_for_direction, sync_risk_from_oi,
     touch_asset_funding, trade_lp_locked_capital, validate_sl_tp,
 };
-use brokex_vault::cpi::{accounts::VaultSettle, settle};
-
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, InitSpace)]
 pub enum ActionType {
     MarketClose,
@@ -140,12 +139,7 @@ fn execute_single_trade<'info>(
     require!(position.asset_id == asset_id, CoreError::Unauthorized);
 
     let trade_id_bytes = trade_id.to_le_bytes();
-    let seeds = [
-        POSITION_SEED,
-        position.trader.as_ref(),
-        asset_id.as_bytes(),
-        trade_id_bytes.as_ref(),
-    ];
+    let seeds = [POSITION_SEED, trade_id_bytes.as_ref()];
     let (expected_pda, _bump) = Pubkey::find_program_address(&seeds, ctx.program_id);
     require!(position_info.key() == expected_pda, CoreError::Unauthorized);
 
@@ -211,13 +205,20 @@ fn execute_single_trade<'info>(
             };
 
             if !trigger { return Err(CoreError::Unauthorized.into()); }
+            let close_reason = match action_type {
+                ActionType::StopLoss => CloseReason::StopLoss,
+                ActionType::TakeProfit => CloseReason::TakeProfit,
+                ActionType::Liquidation => CloseReason::Liquidation,
+                ActionType::MarketClose => CloseReason::Market,
+                _ => unreachable!(),
+            };
             execute_order_close(
                 ctx,
                 &mut position,
                 position_info,
                 trader_account,
                 oracle_price,
-                action_type == ActionType::Liquidation,
+                close_reason,
             )?;
         }
     }
@@ -279,8 +280,12 @@ fn execute_order_open<'info>(
     )?;
 
     let vault_balance = ctx.accounts.vault_token_account.amount;
-    let free_capital = vault_balance.saturating_sub(ctx.accounts.vault_state.total_locked_capital);
-    require!(free_capital >= delta_locked, CoreError::InsufficientVaultLiquidity);
+    let available = brokex_vault::vault_math::available_for_trading(
+        vault_balance,
+        ctx.accounts.vault_state.total_locked_capital,
+        ctx.accounts.vault_state.pending_withdraw_capital,
+    )?;
+    require!(available >= delta_locked, CoreError::InsufficientVaultLiquidity);
 
     let bump = ctx.bumps.settlement_authority;
     let bump_seed = [bump];
@@ -348,161 +353,32 @@ fn execute_order_close<'info>(
     position_info: &AccountInfo<'info>,
     trader_token_account: &AccountInfo<'info>,
     oracle_price: u64,
-    is_liquidation: bool,
+    close_reason: CloseReason,
 ) -> Result<()> {
-    let (oi_long, oi_short, base_spread_fp, base_spread_bps) = {
-        let a = &ctx.accounts.asset;
-        (a.oi_long, a.oi_short, a.base_spread_fp, a.base_spread_bps)
+    let cpi = CloseCpiAccounts {
+        vault_token_account: ctx.accounts.vault_token_account.to_account_info(),
+        core_collateral_token: ctx.accounts.core_collateral_token.to_account_info(),
+        trader_token_account: trader_token_account.clone(),
+        settlement_authority: ctx.accounts.settlement_authority.to_account_info(),
+        vault_state: ctx.accounts.vault_state.to_account_info(),
+        vault_program: ctx.accounts.vault_program.to_account_info(),
+        token_program: ctx.accounts.token_program.to_account_info(),
+        settlement_bump: ctx.bumps.settlement_authority,
     };
-    let execution_price = execution_price_with_spread(
+
+    let collateral_to_close = position.collateral;
+    execute_close(
+        &mut ctx.accounts.asset,
+        position,
         oracle_price,
-        base_spread_fp,
-        base_spread_bps,
-        position.direction,
-        true,
-        oi_long,
-        oi_short,
+        collateral_to_close,
+        close_reason,
+        &cpi,
     )?;
-
-    let oi = position.size;
-    let open_idx = position.open_funding_index;
-    let col = position.collateral;
-
-    let asset = &mut ctx.accounts.asset;
-    let now = Clock::get()?.unix_timestamp;
-    touch_asset_funding(asset, now)?;
-    let cur_idx = funding_index_for_direction(asset, position.direction);
-    let raw_funding = funding_fee_amount(oi, open_idx, cur_idx)?;
-    let funding_fee = raw_funding.min(col);
-    let effective_collateral = col.saturating_sub(funding_fee);
-
-    let bump = ctx.bumps.settlement_authority;
-    let bump_seed = [bump];
-    let signer_seeds: &[&[u8]] = &[SETTLEMENT_SEED, &bump_seed];
-    let signers: &[&[&[u8]]] = &[signer_seeds];
-
-    if funding_fee > 0 {
-        let cpi_accounts = Transfer {
-            from: ctx.accounts.core_collateral_token.to_account_info(),
-            to: ctx.accounts.vault_token_account.to_account_info(),
-            authority: ctx.accounts.settlement_authority.to_account_info(),
-        };
-        let cpi_ctx = CpiContext::new_with_signer(
-            ctx.accounts.token_program.to_account_info().key(),
-            cpi_accounts,
-            signers,
-        );
-        token::transfer(cpi_ctx, funding_fee)?;
-    }
-
-    let pnl = signed_pnl(
-        position.size,
-        position.entry_price,
-        execution_price,
-        position.direction,
-    )?;
-
-    let (vault_pay_trader_profit, vault_collect_loss, core_pay_trader) = if is_liquidation {
-        (0, effective_collateral, 0)
-    } else if pnl >= 0 {
-        let profit = u64::try_from(pnl).map_err(|_| CoreError::Overflow)?;
-        (profit, 0, effective_collateral)
-    } else {
-        let loss = u64::try_from(-pnl).map_err(|_| CoreError::Overflow)?;
-        let collected = std::cmp::min(loss, effective_collateral);
-        let rem = effective_collateral.saturating_sub(collected);
-        (0, collected, rem)
-    };
-
-    let contrib = position.lp_locked_capital;
-    let (new_rl, new_rs, delta_unlocked) = capital_delta_close_remove_side(
-        asset.lp_locked_long,
-        asset.lp_locked_short,
-        position.direction == PositionDirection::Long,
-        contrib,
-        asset.alpha_min_fp,
-        asset.alpha_scale,
-    )?;
-
-    if delta_unlocked > 0 {
-        let cpi_accounts = brokex_vault::cpi::accounts::UpdateLockedCapital {
-            caller: ctx.accounts.settlement_authority.to_account_info(),
-            vault_state: ctx.accounts.vault_state.to_account_info(),
-            vault_token: ctx.accounts.vault_token_account.to_account_info(),
-        };
-        let cpi_ctx = CpiContext::new_with_signer(ctx.accounts.vault_program.to_account_info().key(), cpi_accounts, signers);
-        brokex_vault::cpi::update_locked_capital(cpi_ctx, -(delta_unlocked as i64))?;
-    }
-
-    if core_pay_trader > 0 {
-        let cpi_accounts = Transfer {
-            from: ctx.accounts.core_collateral_token.to_account_info(),
-            to: trader_token_account.to_account_info(),
-            authority: ctx.accounts.settlement_authority.to_account_info(),
-        };
-        let cpi_ctx = CpiContext::new_with_signer(ctx.accounts.token_program.to_account_info().key(), cpi_accounts, signers);
-        token::transfer(cpi_ctx, core_pay_trader)?;
-    }
-
-    if vault_pay_trader_profit > 0 || vault_collect_loss > 0 {
-        let cpi_accounts = VaultSettle {
-            caller: ctx.accounts.settlement_authority.to_account_info(),
-            vault_state: ctx.accounts.vault_state.to_account_info(),
-            vault_token: ctx.accounts.vault_token_account.to_account_info(),
-            core_collateral_token: ctx.accounts.core_collateral_token.to_account_info(),
-            trader_token: trader_token_account.to_account_info(),
-            token_program: ctx.accounts.token_program.to_account_info(),
-        };
-        let cpi_ctx = CpiContext::new_with_signer(ctx.accounts.vault_program.to_account_info().key(), cpi_accounts, signers);
-        settle(cpi_ctx, vault_pay_trader_profit, vault_collect_loss)?;
-    }
-
-    let priced_oi = (position.size as u128).checked_mul(position.entry_price as u128).ok_or(CoreError::Overflow)?;
-    if position.direction == PositionDirection::Long {
-        asset.oi_long = asset
-            .oi_long
-            .checked_sub(position.size)
-            .ok_or(CoreError::InvariantViolation)?;
-        asset.sum_priced_oi_long = asset
-            .sum_priced_oi_long
-            .checked_sub(priced_oi)
-            .ok_or(CoreError::InvariantViolation)?;
-    } else {
-        asset.oi_short = asset
-            .oi_short
-            .checked_sub(position.size)
-            .ok_or(CoreError::InvariantViolation)?;
-        asset.sum_priced_oi_short = asset
-            .sum_priced_oi_short
-            .checked_sub(priced_oi)
-            .ok_or(CoreError::InvariantViolation)?;
-    }
-    asset.lp_locked_long = new_rl;
-    asset.lp_locked_short = new_rs;
-    sync_risk_from_oi(asset);
-
-    position.state = if is_liquidation {
-        PositionState::Liquidated
-    } else {
-        PositionState::Closed
-    };
-    position.close_price = execution_price;
-    position.close_time = Clock::get()?.unix_timestamp;
 
     let mut data = position_info.try_borrow_mut_data()?;
     let mut writer: &mut [u8] = &mut data[8..];
     position.serialize(&mut writer)?;
 
     Ok(())
-}
-
-fn signed_pnl(size: u64, entry: u64, exit: u64, direction: PositionDirection) -> Result<i128> {
-    let size_i = i128::from(size);
-    let entry_i = i128::from(entry);
-    let exit_i = i128::from(exit);
-    let delta = match direction {
-        PositionDirection::Long => exit_i.checked_sub(entry_i).ok_or(CoreError::Overflow)?,
-        PositionDirection::Short => entry_i.checked_sub(exit_i).ok_or(CoreError::Overflow)?,
-    };
-    size_i.checked_mul(delta).ok_or(CoreError::Overflow)?.checked_div(entry_i).ok_or(CoreError::Overflow.into())
 }

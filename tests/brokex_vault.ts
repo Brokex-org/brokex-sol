@@ -14,6 +14,7 @@ import {
   LAMPORTS_PER_SOL,
   PublicKey,
   SystemProgram,
+  TransactionInstruction,
 } from "@solana/web3.js";
 import {
   TOKEN_PROGRAM_ID,
@@ -56,6 +57,8 @@ describe("brokex_vault", () => {
   let adminAta: PublicKey;
   let traderAta: PublicKey;
   let coreCollateralAta: PublicKey;
+  let sharedWithLifecycle = false;
+  let vaultCoreAuthority: PublicKey;
 
   const ONE = new BN(1_000_000); // 1.0 token @ 6 decimals
   const TEN = new BN(10_000_000);
@@ -66,48 +69,63 @@ describe("brokex_vault", () => {
   before(async () => {
     const conn = provider.connection;
 
-    // Include `admin` so a fresh local validator always funds the payer (Surfpool/legacy
-    // sometimes omit the authority keypair from the initial airdrop list).
     for (const kp of [admin, core, trader, attacker]) {
       const sig = await conn.requestAirdrop(kp.publicKey, 5 * LAMPORTS_PER_SOL);
       await conn.confirmTransaction(sig, "confirmed");
     }
-
-    mint = await createMint(
-      conn,
-      admin,
-      admin.publicKey,
-      null,
-      6,
-      undefined,
-      undefined,
-      TOKEN_PROGRAM_ID
-    );
 
     vaultStatePda = PublicKey.findProgramAddressSync(
       [Buffer.from("vault")],
       program.programId
     )[0];
 
-    vaultTokenAta = getAssociatedTokenAddressSync(
-      mint,
-      vaultStatePda,
-      true,
-      TOKEN_PROGRAM_ID,
-      ASSOCIATED_TOKEN_PROGRAM_ID
-    );
+    const existingVault = await conn.getAccountInfo(vaultStatePda);
+    sharedWithLifecycle = existingVault !== null;
 
-    await program.methods
-      .initialize()
-      .accountsPartial({
-        admin: admin.publicKey,
-        stableMint: mint,
-        core: core.publicKey,
-        tokenProgram: TOKEN_PROGRAM_ID,
-        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
-        systemProgram: SystemProgram.programId,
-      })
-      .rpc();
+    if (!sharedWithLifecycle) {
+      mint = await createMint(
+        conn,
+        admin,
+        admin.publicKey,
+        null,
+        6,
+        undefined,
+        undefined,
+        TOKEN_PROGRAM_ID
+      );
+
+      vaultTokenAta = getAssociatedTokenAddressSync(
+        mint,
+        vaultStatePda,
+        true,
+        TOKEN_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      );
+
+      await program.methods
+        .initialize()
+        .accountsPartial({
+          admin: admin.publicKey,
+          stableMint: mint,
+          core: core.publicKey,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+      vaultCoreAuthority = core.publicKey;
+    } else {
+      const state = await program.account.vaultState.fetch(vaultStatePda);
+      mint = state.stableMint;
+      vaultCoreAuthority = state.core;
+      vaultTokenAta = getAssociatedTokenAddressSync(
+        mint,
+        vaultStatePda,
+        true,
+        TOKEN_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      );
+    }
 
     const adminAtaInfo = await getOrCreateAssociatedTokenAccount(
       conn,
@@ -117,7 +135,9 @@ describe("brokex_vault", () => {
     );
     adminAta = adminAtaInfo.address;
 
-    await mintTo(conn, admin, mint, adminAta, admin.publicKey, RAW_100);
+    if (!sharedWithLifecycle) {
+      await mintTo(conn, admin, mint, adminAta, admin.publicKey, RAW_100);
+    }
 
     const traderInfo = await getOrCreateAssociatedTokenAccount(
       conn,
@@ -134,8 +154,17 @@ describe("brokex_vault", () => {
       core.publicKey
     );
     coreCollateralAta = coreColInfo.address;
-    await mintTo(conn, admin, mint, coreCollateralAta, admin.publicKey, RAW_50);
+    if (!sharedWithLifecycle) {
+      await mintTo(conn, admin, mint, coreCollateralAta, admin.publicKey, RAW_50);
+    }
   });
+
+  describe("standalone vault lifecycle", function () {
+    before(function () {
+      if (sharedWithLifecycle) {
+        this.skip();
+      }
+    });
 
   it("initialize — vault state + vault ATA wired correctly", async () => {
     const state = await program.account.vaultState.fetch(vaultStatePda);
@@ -628,6 +657,334 @@ describe("brokex_vault", () => {
           admin: admin.publicKey,
         })
         .rpc();
+    });
+  });
+  });
+
+  describe("queued LP withdrawals", () => {
+    const lpUser = Keypair.generate();
+    let lpMint: PublicKey;
+    let lpEscrow: PublicKey;
+    let lpUserUsdc: PublicKey;
+    let lpUserLp: PublicKey;
+    let lpUserShareBalance: BN;
+
+    function withdrawRequestPda(requestId: BN): PublicKey {
+      return PublicKey.findProgramAddressSync(
+        [Buffer.from("withdraw"), requestId.toArrayLike(Buffer, "le", 8)],
+        program.programId
+      )[0];
+    }
+
+    async function navSyncPreInstruction(): Promise<TransactionInstruction> {
+      if (vaultCoreAuthority.equals(core.publicKey)) {
+        return program.methods
+          .coreSetReportedUnrealizedPnl(new BN(0))
+          .accountsPartial({
+            caller: core.publicKey,
+            vaultState: vaultStatePda,
+            vaultToken: vaultTokenAta,
+          })
+          .signers([core])
+          .instruction();
+      }
+      return program.methods
+        .adminSetReportedUnrealizedPnl(new BN(0))
+        .accountsPartial({
+          admin: admin.publicKey,
+          vaultState: vaultStatePda,
+          vaultToken: vaultTokenAta,
+        })
+        .instruction();
+    }
+
+    async function syncNavAndRun<T>(
+      fn: (navSync: TransactionInstruction) => Promise<T>
+    ): Promise<T> {
+      const navSync = await navSyncPreInstruction();
+      return fn(navSync);
+    }
+
+    before(async () => {
+      const conn = provider.connection;
+      const sig = await conn.requestAirdrop(lpUser.publicKey, 5 * LAMPORTS_PER_SOL);
+      await conn.confirmTransaction(sig, "confirmed");
+
+      const state = await program.account.vaultState.fetch(vaultStatePda);
+      lpMint = state.lpMint;
+      lpEscrow = state.lpEscrow;
+
+      lpUserUsdc = (
+        await getOrCreateAssociatedTokenAccount(conn, admin, mint, lpUser.publicKey)
+      ).address;
+      await mintTo(conn, admin, mint, lpUserUsdc, admin.publicKey, RAW_50);
+      if (sharedWithLifecycle) {
+        await mintTo(
+          conn,
+          admin,
+          mint,
+          lpUserUsdc,
+          admin.publicKey,
+          BigInt(3_000_000_000)
+        );
+      }
+
+      lpUserLp = (
+        await getOrCreateAssociatedTokenAccount(
+          conn,
+          admin,
+          lpMint,
+          lpUser.publicKey
+        )
+      ).address;
+
+      const depositUsdc = sharedWithLifecycle
+        ? new BN(2_000_000_000)
+        : TEN;
+
+      await syncNavAndRun((navSync) =>
+        program.methods
+          .lpDeposit(depositUsdc, new BN(0))
+          .preInstructions([navSync])
+          .accountsPartial({
+            user: lpUser.publicKey,
+            userUsdc: lpUserUsdc,
+            vaultToken: vaultTokenAta,
+            lpMint,
+            userLp: lpUserLp,
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .signers([lpUser])
+          .rpc()
+      );
+
+      lpUserShareBalance = new BN(
+        (await getAccount(conn, lpUserLp)).amount.toString()
+      );
+      expect(lpUserShareBalance.gt(new BN(0))).to.be.true;
+    });
+
+    it("initialize — withdraw queue defaults on vault state", async () => {
+      const state = await program.account.vaultState.fetch(vaultStatePda);
+      if (!sharedWithLifecycle) {
+        expect(state.nextWithdrawRequestId.toNumber()).to.equal(1);
+        expect(state.nextUnfulfilledWithdrawId.toNumber()).to.equal(1);
+        expect(state.pendingWithdrawShares.toNumber()).to.equal(0);
+        expect(state.pendingWithdrawCapital.toNumber()).to.equal(0);
+      }
+      expect(state.lpEscrow.equals(lpEscrow)).to.be.true;
+    });
+
+    it("lpWithdraw — instant path disabled", async () => {
+      try {
+        await syncNavAndRun((navSync) =>
+          program.methods
+            .lpWithdraw(ONE, new BN(0))
+            .preInstructions([navSync])
+            .accountsPartial({
+              user: lpUser.publicKey,
+              userUsdc: lpUserUsdc,
+              vaultToken: vaultTokenAta,
+              lpMint,
+              userLp: lpUserLp,
+              tokenProgram: TOKEN_PROGRAM_ID,
+            })
+            .signers([lpUser])
+            .rpc()
+        );
+        expect.fail("expected InstantWithdrawDisabled");
+      } catch (e) {
+        expectAnchorCode(e, "InstantWithdrawDisabled");
+      }
+    });
+
+    it("requestWithdraw → processWithdrawals — pays USDC and clears reserve", async () => {
+      const shares = lpUserShareBalance.div(new BN(4));
+      expect(shares.gt(new BN(0))).to.be.true;
+      const stateBefore = await program.account.vaultState.fetch(vaultStatePda);
+      const requestId = stateBefore.nextWithdrawRequestId;
+
+      await syncNavAndRun((navSync) =>
+        program.methods
+          .requestWithdraw(shares)
+          .preInstructions([navSync])
+          .accountsPartial({
+            user: lpUser.publicKey,
+            vaultState: vaultStatePda,
+            vaultToken: vaultTokenAta,
+            lpMint,
+            userLp: lpUserLp,
+            lpEscrow,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .signers([lpUser])
+          .rpc()
+      );
+
+      const mid = await program.account.vaultState.fetch(vaultStatePda);
+      expect(mid.pendingWithdrawShares.toString()).to.equal(shares.toString());
+      expect(mid.pendingWithdrawCapital.toNumber()).to.be.greaterThan(0);
+
+      const usdcBefore = (await getAccount(provider.connection, lpUserUsdc)).amount;
+
+      await syncNavAndRun((navSync) =>
+        program.methods
+          .processWithdrawals(1)
+          .preInstructions([navSync])
+          .accountsPartial({
+            keeper: attacker.publicKey,
+            vaultState: vaultStatePda,
+            vaultToken: vaultTokenAta,
+            lpMint,
+            lpEscrow,
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .remainingAccounts([
+            {
+              pubkey: PublicKey.findProgramAddressSync(
+                [Buffer.from("withdraw"), requestId.toArrayLike(Buffer, "le", 8)],
+                program.programId
+              )[0],
+              isWritable: true,
+              isSigner: false,
+            },
+            { pubkey: lpUserUsdc, isWritable: true, isSigner: false },
+            {
+              pubkey: PublicKey.findProgramAddressSync(
+                [Buffer.from("withdraw_active"), lpUser.publicKey.toBuffer()],
+                program.programId
+              )[0],
+              isWritable: true,
+              isSigner: false,
+            },
+            { pubkey: lpUser.publicKey, isWritable: true, isSigner: false },
+          ])
+          .signers([attacker])
+          .rpc()
+      );
+
+      const usdcAfter = (await getAccount(provider.connection, lpUserUsdc)).amount;
+      expect(usdcAfter > usdcBefore).to.be.true;
+
+      const after = await program.account.vaultState.fetch(vaultStatePda);
+      expect(after.pendingWithdrawShares.toNumber()).to.equal(0);
+      expect(after.pendingWithdrawCapital.toNumber()).to.equal(0);
+      expect(after.nextUnfulfilledWithdrawId.toNumber()).to.equal(
+        requestId.toNumber() + 1
+      );
+
+      const activeInfo = await provider.connection.getAccountInfo(
+        PublicKey.findProgramAddressSync(
+          [Buffer.from("withdraw_active"), lpUser.publicKey.toBuffer()],
+          program.programId
+        )[0]
+      );
+      expect(activeInfo).to.be.null;
+    });
+
+    it("cancelWithdrawRequest — returns escrowed LP shares", async () => {
+      const cancelUser = Keypair.generate();
+      const sig = await provider.connection.requestAirdrop(
+        cancelUser.publicKey,
+        2 * LAMPORTS_PER_SOL
+      );
+      await provider.connection.confirmTransaction(sig, "confirmed");
+
+      const cancelUsdc = (
+        await getOrCreateAssociatedTokenAccount(
+          provider.connection,
+          admin,
+          mint,
+          cancelUser.publicKey
+        )
+      ).address;
+      await mintTo(
+        provider.connection,
+        admin,
+        mint,
+        cancelUsdc,
+        admin.publicKey,
+        sharedWithLifecycle ? BigInt(3_000_000_000) : RAW_50
+      );
+      const cancelLp = (
+        await getOrCreateAssociatedTokenAccount(
+          provider.connection,
+          admin,
+          lpMint,
+          cancelUser.publicKey
+        )
+      ).address;
+
+      const cancelDepositUsdc = sharedWithLifecycle
+        ? new BN(2_000_000_000)
+        : new BN(5_000_000);
+
+      await syncNavAndRun((navSync) =>
+        program.methods
+          .lpDeposit(cancelDepositUsdc, new BN(0))
+          .preInstructions([navSync])
+          .accountsPartial({
+            user: cancelUser.publicKey,
+            userUsdc: cancelUsdc,
+            vaultToken: vaultTokenAta,
+            lpMint,
+            userLp: cancelLp,
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .signers([cancelUser])
+          .rpc()
+      );
+
+      const cancelShareBalance = new BN(
+        (await getAccount(provider.connection, cancelLp)).amount.toString()
+      );
+      const reqShares = cancelShareBalance.div(new BN(5));
+      expect(reqShares.gt(new BN(0))).to.be.true;
+      const st0 = await program.account.vaultState.fetch(vaultStatePda);
+      const reqId = st0.nextWithdrawRequestId;
+
+      await syncNavAndRun((navSync) =>
+        program.methods
+          .requestWithdraw(reqShares)
+          .preInstructions([navSync])
+          .accountsPartial({
+            user: cancelUser.publicKey,
+            vaultState: vaultStatePda,
+            vaultToken: vaultTokenAta,
+            lpMint,
+            userLp: cancelLp,
+            lpEscrow,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .signers([cancelUser])
+          .rpc()
+      );
+
+      const lpBefore = (await getAccount(provider.connection, cancelLp)).amount;
+
+      await program.methods
+        .cancelWithdrawRequest()
+        .accountsPartial({
+          user: cancelUser.publicKey,
+          vaultState: vaultStatePda,
+          withdrawRequest: withdrawRequestPda(reqId),
+          lpEscrow,
+          userLp: cancelLp,
+          tokenProgram: TOKEN_PROGRAM_ID,
+        })
+        .signers([cancelUser])
+        .rpc();
+
+      const lpAfter = (await getAccount(provider.connection, cancelLp)).amount;
+      expect(lpAfter - lpBefore).to.equal(BigInt(reqShares.toString()));
+
+      const st1 = await program.account.vaultState.fetch(vaultStatePda);
+      expect(st1.pendingWithdrawShares.toNumber()).to.equal(0);
+      expect(st1.nextUnfulfilledWithdrawId.toNumber()).to.equal(
+        reqId.toNumber() + 1
+      );
     });
   });
 });

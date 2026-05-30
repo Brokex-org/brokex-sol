@@ -41,9 +41,7 @@ pub struct OpenPosition<'info> {
         payer = trader,
         space = 8 + Position::INIT_SPACE,
         seeds = [
-            POSITION_SEED, 
-            trader.key().as_ref(), 
-            asset_id.as_bytes(), 
+            POSITION_SEED,
             config.next_position_id.to_le_bytes().as_ref()
         ],
         bump
@@ -199,9 +197,13 @@ pub fn open_position_handler(
 
         // Trade Acceptance Rule 
         let vault_balance = ctx.accounts.vault_token_account.amount;
-        let free_capital = vault_balance.saturating_sub(ctx.accounts.vault_state.total_locked_capital);
-        
-        require!(free_capital >= delta_locked, CoreError::InsufficientVaultLiquidity);
+        let available = brokex_vault::vault_math::available_for_trading(
+            vault_balance,
+            ctx.accounts.vault_state.total_locked_capital,
+            ctx.accounts.vault_state.pending_withdraw_capital,
+        )?;
+
+        require!(available >= delta_locked, CoreError::InsufficientVaultLiquidity);
 
         // Update Vault Locked Capital via CPI
         if delta_locked > 0 {

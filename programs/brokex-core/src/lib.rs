@@ -1,3 +1,4 @@
+pub mod close_engine;
 pub mod constants;
 pub mod error;
 pub mod instructions;
@@ -89,8 +90,9 @@ pub mod brokex_core {
         ctx: Context<ClosePosition>,
         asset_id: String,
         trade_id: u64,
+        collateral_to_close: u64,
     ) -> Result<()> {
-        instructions::close_position_handler(ctx, asset_id, trade_id)
+        instructions::close_position_handler(ctx, asset_id, trade_id, collateral_to_close)
     }
 
     pub fn emergency_close(

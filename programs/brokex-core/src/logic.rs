@@ -504,6 +504,31 @@ pub fn lp_reported_unrealized_pnl_from_trader_pnl(trader_pnl: i128) -> Result<i1
     trader_pnl.checked_neg().ok_or(error!(CoreError::Overflow))
 }
 
+/// Signed PnL in raw stable units for a position slice (positive = trader profit).
+pub fn signed_pnl(
+    size: u64,
+    entry_price: u64,
+    exit_price: u64,
+    direction: PositionDirection,
+) -> Result<i128> {
+    require!(entry_price > 0, CoreError::InvalidPrice);
+
+    let size_i = i128::from(size);
+    let entry_i = i128::from(entry_price);
+    let exit_i = i128::from(exit_price);
+
+    let delta = match direction {
+        PositionDirection::Long => exit_i.checked_sub(entry_i).ok_or(CoreError::Overflow)?,
+        PositionDirection::Short => entry_i.checked_sub(exit_i).ok_or(CoreError::Overflow)?,
+    };
+
+    size_i
+        .checked_mul(delta)
+        .ok_or(error!(CoreError::Overflow))?
+        .checked_div(entry_i)
+        .ok_or(error!(CoreError::Overflow))
+}
+
 /// Extended MVP §§8–9 / EVM `_applySpread`. Uses **pre-trade** OI (book before this fill updates aggregates).
 /// `base_spread_fp`: fixed-point on [`PRECISION`] (same as `Asset.base_spread_fp`), not decimal basis points.
 /// `is_close`: `false` = open, `true` = close.
@@ -930,5 +955,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fp_close, fp_only);
+    }
+
+    #[test]
+    fn signed_pnl_long_profit_when_exit_above_entry() {
+        let pnl =
+            signed_pnl(1_000_000, 900_000, 1_000_000, PositionDirection::Long).unwrap();
+        assert!(pnl > 0);
+    }
+
+    #[test]
+    fn signed_pnl_short_profit_when_exit_below_entry() {
+        let pnl =
+            signed_pnl(1_000_000, 1_000_000, 900_000, PositionDirection::Short).unwrap();
+        assert!(pnl > 0);
+    }
+
+    #[test]
+    fn signed_pnl_long_loss_when_exit_below_entry() {
+        let pnl =
+            signed_pnl(1_000_000, 1_000_000, 900_000, PositionDirection::Long).unwrap();
+        assert!(pnl < 0);
     }
 }

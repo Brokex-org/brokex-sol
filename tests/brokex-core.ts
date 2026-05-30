@@ -208,12 +208,7 @@ describe("brokex-core", () => {
     const config = await program.account.protocolConfig.fetch(configPda);
     const firstPositionId = config.nextPositionId;
     const [positionPda] = PublicKey.findProgramAddressSync(
-      [
-        POSITION_SEED,
-        admin.publicKey.toBuffer(),
-        Buffer.from(assetId),
-        firstPositionId.toArrayLike(Buffer, "le", 8),
-      ],
+      [POSITION_SEED, firstPositionId.toArrayLike(Buffer, "le", 8)],
       program.programId
     );
     assert.ok(positionPda);

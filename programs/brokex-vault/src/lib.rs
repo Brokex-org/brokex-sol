@@ -22,12 +22,15 @@ pub mod brokex_vault {
     // also import `accounts` from the parent crate (e.g. re-exports), causing E0428 duplicate name.
     use anchor_lang::prelude::{Context, Result};
     use super::{
-        admin_set_reported_unrealized_pnl_handler, core_set_reported_unrealized_pnl_handler,
+        admin_set_reported_unrealized_pnl_handler, cancel_withdraw_request_handler,
+        core_set_reported_unrealized_pnl_handler,
         deposit_handler, initialize_handler,
-        lp_deposit_handler, lp_withdraw_handler, set_paused_handler, settle_handler,
+        lp_deposit_handler, lp_withdraw_handler, process_withdrawals_handler,
+        request_withdraw_handler, set_paused_handler, settle_handler,
         update_locked_capital_handler, withdraw_handler,
-        AdminSetPaused, AdminSetReportedUnrealizedPnl, CoreSetReportedUnrealizedPnl, Initialize,
-        LpDeposit, LpWithdraw,
+        AdminSetPaused, AdminSetReportedUnrealizedPnl, CancelWithdrawRequest,
+        CoreSetReportedUnrealizedPnl, Initialize,
+        LpDeposit, LpWithdraw, ProcessWithdrawals, RequestWithdraw,
         UpdateLockedCapital, VaultDeposit, VaultSettle, VaultWithdraw,
     };
 
@@ -75,8 +78,26 @@ pub mod brokex_vault {
         lp_deposit_handler(ctx, amount, min_shares)
     }
 
-    /// Public LP withdraw
+    /// Public LP withdraw (deprecated — use `request_withdraw` + `process_withdrawals`).
     pub fn lp_withdraw(ctx: Context<LpWithdraw>, shares: u64, min_usdc: u64) -> Result<()> {
         lp_withdraw_handler(ctx, shares, min_usdc)
+    }
+
+    /// Queue an LP withdrawal — escrows shares; does not burn or pay USDC immediately.
+    pub fn request_withdraw(ctx: Context<RequestWithdraw>, shares: u64) -> Result<()> {
+        request_withdraw_handler(ctx, shares)
+    }
+
+    /// Cancel a pending withdrawal and return escrowed LP shares.
+    pub fn cancel_withdraw_request(ctx: Context<CancelWithdrawRequest>) -> Result<()> {
+        cancel_withdraw_request_handler(ctx)
+    }
+
+    /// Permissionless FIFO withdrawal processor with partial fulfillment.
+    pub fn process_withdrawals<'info>(
+        ctx: Context<'info, ProcessWithdrawals<'info>>,
+        max_loops: u32,
+    ) -> Result<()> {
+        process_withdrawals_handler(ctx, max_loops)
     }
 }

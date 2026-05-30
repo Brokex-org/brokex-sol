@@ -46,6 +46,14 @@ pub struct Initialize<'info> {
     )]
     pub lp_mint: Account<'info, Mint>,
 
+    #[account(
+        init,
+        payer = admin,
+        associated_token::mint = lp_mint,
+        associated_token::authority = vault_state,
+    )]
+    pub lp_escrow: Account<'info, TokenAccount>,
+
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
@@ -256,6 +264,146 @@ pub struct LpWithdraw<'info> {
         constraint = user_lp.mint == vault_state.lp_mint @ ErrorCode::InvalidVaultValue,
     )]
     pub user_lp: Account<'info, TokenAccount>,
+
+    pub token_program: Program<'info, Token>,
+}
+
+/// Queued LP withdrawal request — escrows shares; USDC paid later by keeper (FIFO queue).
+#[derive(Accounts)]
+pub struct RequestWithdraw<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"vault"],
+        bump = vault_state.bump,
+    )]
+    pub vault_state: Box<Account<'info, state::VaultState>>,
+
+    #[account(
+        init,
+        payer = user,
+        space = 8 + state::UserActiveWithdraw::INIT_SPACE,
+        seeds = [b"withdraw_active", user.key().as_ref()],
+        bump
+    )]
+    pub user_active_withdraw: Box<Account<'info, state::UserActiveWithdraw>>,
+
+    #[account(
+        init,
+        payer = user,
+        space = 8 + state::WithdrawalRequest::INIT_SPACE,
+        seeds = [b"withdraw", vault_state.next_withdraw_request_id.to_le_bytes().as_ref()],
+        bump
+    )]
+    pub withdraw_request: Box<Account<'info, state::WithdrawalRequest>>,
+
+    #[account(
+        mut,
+        constraint = vault_token.key() == vault_state.token_vault @ ErrorCode::InvalidVaultValue,
+    )]
+    pub vault_token: Box<Account<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        constraint = lp_mint.key() == vault_state.lp_mint @ ErrorCode::InvalidVaultValue,
+    )]
+    pub lp_mint: Box<Account<'info, Mint>>,
+
+    #[account(
+        mut,
+        constraint = user_lp.owner == user.key() @ ErrorCode::NotOwner,
+        constraint = user_lp.mint == lp_mint.key() @ ErrorCode::InvalidVaultValue,
+    )]
+    pub user_lp: Box<Account<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        constraint = lp_escrow.key() == vault_state.lp_escrow @ ErrorCode::InvalidVaultValue,
+        constraint = lp_escrow.mint == lp_mint.key() @ ErrorCode::InvalidVaultValue,
+    )]
+    pub lp_escrow: Box<Account<'info, TokenAccount>>,
+
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+/// Cancel a pending withdrawal — returns escrowed LP shares to the user.
+#[derive(Accounts)]
+pub struct CancelWithdrawRequest<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"vault"],
+        bump = vault_state.bump,
+    )]
+    pub vault_state: Account<'info, state::VaultState>,
+
+    #[account(
+        mut,
+        close = user,
+        seeds = [b"withdraw_active", user.key().as_ref()],
+        bump = user_active_withdraw.bump,
+        constraint = user_active_withdraw.request_id == withdraw_request.id @ ErrorCode::NoActiveWithdrawRequest,
+    )]
+    pub user_active_withdraw: Account<'info, state::UserActiveWithdraw>,
+
+    #[account(
+        mut,
+        seeds = [b"withdraw", withdraw_request.id.to_le_bytes().as_ref()],
+        bump = withdraw_request.bump,
+        constraint = withdraw_request.owner == user.key() @ ErrorCode::NotOwner,
+    )]
+    pub withdraw_request: Account<'info, state::WithdrawalRequest>,
+
+    #[account(
+        mut,
+        constraint = lp_escrow.key() == vault_state.lp_escrow @ ErrorCode::InvalidVaultValue,
+    )]
+    pub lp_escrow: Account<'info, TokenAccount>,
+
+    #[account(
+        mut,
+        constraint = user_lp.owner == user.key() @ ErrorCode::NotOwner,
+        constraint = user_lp.mint == vault_state.lp_mint @ ErrorCode::InvalidVaultValue,
+    )]
+    pub user_lp: Account<'info, TokenAccount>,
+
+    pub token_program: Program<'info, Token>,
+}
+
+/// Permissionless FIFO withdrawal processor — partial fills supported.
+#[derive(Accounts)]
+pub struct ProcessWithdrawals<'info> {
+    pub keeper: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"vault"],
+        bump = vault_state.bump,
+    )]
+    pub vault_state: Account<'info, state::VaultState>,
+
+    #[account(
+        mut,
+        constraint = vault_token.key() == vault_state.token_vault @ ErrorCode::InvalidVaultValue,
+    )]
+    pub vault_token: Account<'info, TokenAccount>,
+
+    #[account(
+        mut,
+        constraint = lp_mint.key() == vault_state.lp_mint @ ErrorCode::InvalidVaultValue,
+    )]
+    pub lp_mint: Account<'info, Mint>,
+
+    #[account(
+        mut,
+        constraint = lp_escrow.key() == vault_state.lp_escrow @ ErrorCode::InvalidVaultValue,
+    )]
+    pub lp_escrow: Account<'info, TokenAccount>,
 
     pub token_program: Program<'info, Token>,
 }

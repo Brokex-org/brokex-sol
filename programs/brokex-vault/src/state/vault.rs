@@ -36,4 +36,42 @@ pub struct VaultState {
 
     /// Slot of the last successful `core_set_reported_unrealized_pnl`; `u64::MAX` = never synced (LP blocked).
     pub last_pnl_sync_slot: u64,
+
+    /// Monotonic counter; next request receives this id then increments.
+    pub next_withdraw_request_id: u64,
+
+    /// FIFO cursor — first request id not yet fully fulfilled.
+    pub next_unfulfilled_withdraw_id: u64,
+
+    /// Total LP shares escrowed across active withdrawal requests.
+    pub pending_withdraw_shares: u64,
+
+    /// USDC value reserved for pending withdrawals (reduces capital available for new trades).
+    pub pending_withdraw_capital: u64,
+
+    /// Vault-owned ATA holding escrowed LP shares during pending withdrawals.
+    pub lp_escrow: Pubkey,
+}
+
+/// Global FIFO withdrawal queue entry (`["withdraw", id]`).
+#[account]
+#[derive(InitSpace)]
+pub struct WithdrawalRequest {
+    pub id: u64,
+    pub owner: Pubkey,
+    pub shares_requested: u64,
+    pub shares_remaining: u64,
+    /// Remaining USDC reserved for this request at queue time (released on fulfill/cancel).
+    pub usdc_reserved: u64,
+    pub created_at: i64,
+    pub completed: bool,
+    pub bump: u8,
+}
+
+/// Tracks a user's single active withdrawal request (`["withdraw_active", owner]`).
+#[account]
+#[derive(InitSpace)]
+pub struct UserActiveWithdraw {
+    pub request_id: u64,
+    pub bump: u8,
 }
